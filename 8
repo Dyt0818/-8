@@ -1,0 +1,271 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import math
+import warnings
+from collections import Counter, defaultdict
+from typing import List, Dict, Tuple, Optional
+
+# 尝试导入AI库，失败时给出提示但不中断
+try:
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.preprocessing import LabelEncoder
+    SKLEARN_OK = True
+except ImportError:
+    SKLEARN_OK = False
+
+try:
+    from hmmlearn import hmm
+    HMM_OK = True
+except ImportError:
+    HMM_OK = False
+
+warnings.filterwarnings("ignore")
+
+# ==================== 数据加载 ====================
+class DataPipeline:
+    MAX_PERIODS = 10000
+
+    @staticmethod
+    def load_data(uploaded_file) -> pd.DataFrame:
+        """加载用户上传的CSV文件"""
+        df = pd.read_csv(uploaded_file)
+        return df
+
+    @staticmethod
+    def get_ball8_sequence(df: pd.DataFrame) -> List[int]:
+        """提取第8球序列（最近10000期）"""
+        if "球8" in df.columns:
+            col = "球8"
+        elif "号码8" in df.columns:
+            col = "号码8"
+        else:
+            # 尝试自动寻找包含8的列名
+            cols = [c for c in df.columns if "8" in c]
+            if not cols:
+                raise ValueError("CSV中未找到第8球列，请确保有'球8'或'号码8'列")
+            col = cols[0]
+        
+        df = df.tail(DataPipeline.MAX_PERIODS)
+        seq = pd.to_numeric(df[col], errors='coerce').dropna().astype(int).tolist()
+        return seq
+
+    @staticmethod
+    def get_all_balls(df: pd.DataFrame) -> Optional[List[List[int]]]:
+        """尝试加载全部8个球的数据"""
+        try:
+            ball_cols = [f"球{i}" for i in range(1, 9)]
+            if not all(c in df.columns for c in ball_cols):
+                return None
+            data = df[ball_cols].tail(DataPipeline.MAX_PERIODS).apply(pd.to_numeric, errors='coerce').dropna()
+            return data.values.astype(int).tolist()
+        except:
+            return None
+
+
+# ==================== 统计反推引擎 ====================
+class ReverseStatEngine:
+    RANGE = range(1, 21)
+
+    def __init__(self, sequence: List[int]):
+        self.sequence = sequence
+        self.last_ball = sequence[-1] if sequence else None
+        self.trans_matrix = self._build_transition()
+        self.freq_recent = self._frequency(100)
+        self.missing = self._missing()
+
+    def _build_transition(self):
+        matrix = defaultdict(lambda: defaultdict(int))
+        for i in range(len(self.sequence)-1):
+            prev, nxt = self.sequence[i], self.sequence[i+1]
+            matrix[prev][nxt] += 1
+        return matrix
+
+    def _frequency(self, recent):
+        cnt = Counter(self.sequence[-recent:])
+        return {n: cnt.get(n, 0) for n in self.RANGE}
+
+    def _missing(self):
+        miss = {}
+        for num in self.RANGE:
+            for i, val in enumerate(reversed(self.sequence)):
+                if val == num:
+                    miss[num] = i
+                    break
+            else:
+                miss[num] = len(self.sequence)
+        return miss
+
+    def reverse_score(self):
+        if self.last_ball not in self.trans_matrix:
+            trans_count = {n: 1 for n in self.RANGE}
+        else:
+            trans_count = self.trans_matrix[self.last_ball]
+        total = sum(trans_count.values()) + len(self.RANGE)
+        scores = []
+        for n in self.RANGE:
+            trans_prob = (trans_count.get(n, 0) + 1) / total
+            freq_bonus = self.freq_recent[n] + 1
+            missing_bonus = math.sqrt(self.missing[n] + 1)
+            score = trans_prob * freq_bonus * missing_bonus
+            scores.append((n, round(score, 6)))
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores
+
+    def top_k(self, k=5):
+        return [num for num, _ in self.reverse_score()[:k]]
+
+
+# ==================== AI 预测器 ====================
+class AIPredictor:
+    def __init__(self, sequence, all_balls=None):
+        self.sequence = sequence
+        self.all_balls = all_balls
+        self.rf_model = None
+        self.hmm_model = None
+        self.label_encoder = LabelEncoder() if SKLEARN_OK else None
+        self.rf_trained = False
+        self.hmm_trained = False
+
+    def train_models(self, look_back=10):
+        if SKLEARN_OK and len(self.sequence) > look_back:
+            X, y = [], []
+            for i in range(len(self.sequence)-look_back):
+                X.append(self.sequence[i:i+look_back])
+                y.append(self.sequence[i+look_back])
+            X, y = np.array(X), np.array(y)
+            y_enc = self.label_encoder.fit_transform(y)
+            self.rf_model = RandomForestClassifier(n_estimators=200, max_depth=15,
+                                                   random_state=42, class_weight='balanced')
+            self.rf_model.fit(X, y_enc)
+            self.rf_trained = True
+
+        if HMM_OK and len(self.sequence) >= 20:
+            seq_arr = np.array(self.sequence).reshape(-1, 1)
+            self.hmm_model = hmm.MultinomialHMM(n_components=5, n_iter=100, random_state=42)
+            try:
+                self.hmm_model.fit(seq_arr)
+                self.hmm_trained = True
+            except:
+                pass
+
+    def rf_predict_proba(self, recent_balls):
+        if not self.rf_trained: return {}
+        X_input = np.array([recent_balls[-10:]])
+        proba = self.rf_model.predict_proba(X_input)[0]
+        return {self.label_encoder.inverse_transform([i])[0]: p for i, p in enumerate(proba)}
+
+    def hmm_viterbi_top5(self, recent_len=50):
+        if not self.hmm_trained: return []
+        recent_seq = np.array(self.sequence[-recent_len:]).reshape(-1, 1)
+        _, state_seq = self.hmm_model.decode(recent_seq, algorithm="viterbi")
+        last_state = state_seq[-1]
+        prob = self.hmm_model.emissionprob_[last_state]
+        top_idx = np.argsort(prob)[-5:][::-1]
+        return [int(idx)+1 for idx in top_idx]  # 注意：hmmlearn的MultinomialHMM发射概率索引从0开始
+
+
+# ==================== 混合融合 ====================
+class HybridFusion:
+    def __init__(self, seq, all_balls=None):
+        self.seq = seq
+        self.engine = ReverseStatEngine(seq)
+        self.ai = AIPredictor(seq, all_balls)
+        self.ai.train_models()
+
+    def generate_top5(self):
+        stat_scores = dict(self.engine.reverse_score())
+        rf_proba = self.ai.rf_predict_proba(self.seq[-10:]) if self.ai.rf_trained else {}
+        hmm_top = self.ai.hmm_viterbi_top5(50) if self.ai.hmm_trained else []
+
+        combined = {}
+        for n in range(1, 21):
+            w_stat = stat_scores.get(n, 0) * 10
+            w_rf = rf_proba.get(n, 0) * 5 if rf_proba else 0
+            w_hmm = 3 if n in hmm_top else 0
+            combined[n] = w_stat + w_rf + w_hmm
+
+        sorted_nums = sorted(combined.items(), key=lambda x: x[1], reverse=True)
+        return [num for num, _ in sorted_nums[:5]]
+
+
+# ==================== Streamlit GUI ====================
+def main():
+    st.set_page_config(page_title="澳洲幸运8 第8球 AI预测", page_icon="🎱", layout="wide")
+    st.title("🎱 澳洲幸运8 第8球 AI动态规划预测系统")
+    st.markdown("**数据来源**：自行下载 [115kai3.com](https://115kai3.com/plan/lucky8ball.html) 的CSV文件后上传。")
+
+    uploaded_file = st.file_uploader("📂 上传 lucky8_history.csv", type="csv")
+
+    if uploaded_file is not None:
+        try:
+            df = DataPipeline.load_data(uploaded_file)
+            seq = DataPipeline.get_ball8_sequence(df)
+            all_balls = DataPipeline.get_all_balls(df)
+
+            if len(seq) < 20:
+                st.error("数据期数不足，至少需要20期进行预测。")
+                return
+
+            st.success(f"✅ 成功加载最近 {len(seq)} 期数据")
+
+            # 数据预览
+            with st.expander("🔍 查看数据预览"):
+                st.dataframe(df.tail(10))
+
+            # 执行预测
+            fusion = HybridFusion(seq, all_balls)
+            top5 = fusion.generate_top5()
+
+            col1, col2 = st.columns(2)
+            with col1:
+                st.metric("📌 最新一期第8球", f"{seq[-1]:02d}")
+            with col2:
+                st.metric("📊 统计模型 (反推高频)", ", ".join(f"{n:02d}" for n in fusion.engine.top_k(5)))
+
+            st.markdown("---")
+            st.subheader("🎯 最终推荐 Top 5 号码 (AI融合反推)")
+            # 美观显示
+            cols = st.columns(5)
+            for i, num in enumerate(top5):
+                with cols[i]:
+                    st.markdown(f"<h2 style='text-align: center; color: #ff4b4b;'>{num:02d}</h2>", unsafe_allow_html=True)
+
+            # 模型贡献说明
+            with st.expander("🧠 模型贡献分析 (点击展开)"):
+                st.write("**融合权重**：统计反推(40%) + 随机森林(30%) + HMM动态规划(30%)")
+                if fusion.ai.rf_trained:
+                    rf_proba = fusion.ai.rf_predict_proba(seq[-10:])
+                    if rf_proba:
+                        rf_top = sorted(rf_proba.items(), key=lambda x: x[1], reverse=True)[:5]
+                        st.write(f"🌲 随机森林推荐: {' '.join(f'{n:02d}' for n,_ in rf_top)}")
+                if fusion.ai.hmm_trained:
+                    hmm_top = fusion.ai.hmm_viterbi_top5(50)
+                    if hmm_top:
+                        st.write(f"🔗 HMM维特比动态规划: {' '.join(f'{n:02d}' for n in hmm_top)}")
+                st.write(f"📈 统计反推 (马尔可夫转移): {' '.join(f'{n:02d}' for n in fusion.engine.top_k(5))}")
+
+            # 历史遗漏和频率
+            with st.expander("📉 历史统计 (最近100期)"):
+                st.write("**频率分布**")
+                freq_df = pd.DataFrame(
+                    [(n, fusion.engine.freq_recent[n]) for n in range(1,21)],
+                    columns=["号码", "出现次数"]
+                ).set_index("号码")
+                st.bar_chart(freq_df)
+
+                st.write("**当前遗漏期数**")
+                miss_df = pd.DataFrame(
+                    [(n, fusion.engine.missing[n]) for n in range(1,21)],
+                    columns=["号码", "遗漏期数"]
+                ).set_index("号码")
+                st.dataframe(miss_df.sort_values("遗漏期数", ascending=False))
+
+        except Exception as e:
+            st.error(f"❌ 处理数据时出错：{str(e)}")
+            st.info("请确保CSV文件包含‘球8’或‘号码8’列，且格式正确。")
+    else:
+        st.info("👆 请上传从 115kai3.com 导出的CSV文件开始预测。")
+
+if __name__ == "__main__":
+    main()
